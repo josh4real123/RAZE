@@ -24,7 +24,7 @@ button{font:inherit;color:inherit}
 
 /* ---------- title screen ---------- */
 #menu{position:absolute;inset:0;z-index:2;overflow:hidden;--mx:0;--my:0;transition:opacity .7s ease .2s}
-#menu.out{opacity:0;pointer-events:none}
+#menu.out{opacity:0}#menu.out,#menu.out *{pointer-events:none!important}
 .intro{animation:fadeIn 1.6s ease-out backwards}
 @keyframes fadeIn{from{opacity:0}}
 .px{transform:translate3d(calc(var(--mx) * -10px),calc(var(--my) * -6px),0);transition:transform 1.2s cubic-bezier(.16,1,.3,1)}
@@ -6055,7 +6055,11 @@ function ghHud() {
   box.classList.toggle('on', on); if (!on) return;
   const G = GH.play, src = GH.src;
   box.classList.toggle('none', !G);
-  if (!G) { $('#ghWho').textContent = GH.loading && GH.mode !== 'pb' ? 'Ghost' : 'No ghost yet'; $('#ghVal').textContent = GH.mode === 'pb' ? 'finish a run to make one' : 'loading…'; box.className = 'ghhud on none'; return; }
+  if (!G) {
+    if (GH.noneHide && !(GH.loading && GH.mode !== 'pb')) { box.classList.remove('on'); return; }
+    $('#ghWho').textContent = GH.loading && GH.mode !== 'pb' ? 'Ghost' : 'No ghost yet'; $('#ghVal').textContent = GH.mode === 'pb' ? 'finish a run to make one' : 'loading…'; box.className = 'ghhud on none';
+    if (!GH.noneAt) GH.noneAt = performance.now(); return;
+  }
   $('#ghWho').textContent = (src.kind === 'wr' ? 'Record · ' : src.kind === 'player' ? 'Ghost · ' : '') + src.name;
   const d = GH.dt;
   if (!runStarted || d === null) { $('#ghVal').textContent = fmt(G.t); box.className = 'ghhud on'; }
@@ -6171,7 +6175,7 @@ function startGame(fromNet) {
   if (fromNet !== true && NET.state !== 'idle' && !NET.on) netLeave();
   initAudio(); sfx.start();
   pulse(pz, 'fire'); pulse($('#mflash'));
-  game.classList.add('on'); menu.classList.add('out');
+  game.classList.add('on'); menu.classList.add('out'); GH.noneAt = 0; GH.noneHide = false;
   playing = true; paused = false; dragging = false; finishing = false;
   warp = null; game.classList.remove('warping'); $('#warp').classList.remove('on'); el.warpfx.style.opacity = 0; roll = 0; $('#result').hidden = true;
   if (!ok) { $('#nogl').hidden = false; return; }
@@ -6662,6 +6666,7 @@ function drawKnife(RH, pose, prog) {
 }
 let lastSt = '', lastSv = '', lastT = '', lastSpeedOp = -1, lastMeter = -1;
 function hud() {
+  if (GH.noneAt && !GH.noneHide && (runStarted || performance.now() - GH.noneAt > 5000)) { GH.noneHide = true; GH.noneAt = 0; if (!GH.play) $('#ghHud').classList.remove('on'); }
   const sp = Math.hypot(P.vx, P.vz);
   const st = P.slide ? 'Sliding' : !P.ground ? (sp > 300 ? 'Bunnyhop' : 'Airborne') : P.duck ? 'Crouched' : (keys.ShiftLeft || keys.ShiftRight) && sp > 5 ? 'Walking' : sp > 5 ? 'Running' : 'Ready';
   if (st !== lastSt) { el.state.textContent = st; lastSt = st; }

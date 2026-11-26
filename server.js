@@ -26,17 +26,21 @@ const OWNER_KEY = String(process.env.OWNER_KEY || '');
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 const LIMITS = {
-  msgBytes: 16 * 1024,      // biggest single message a client may send
+  msgBytes: 400 * 1024,     // biggest single message a client may send (a long ghost run is the biggest)
+  byteRate: 256 * 1024, byteBurst: 1024 * 1024,   // bytes per second a client may send (token bucket)
   presBytes: 4096,          // biggest presence object
   connsPerIp: Number(process.env.MAX_CONNS_PER_IP) || 40,   // schools and homes share one address
   roomsPerConn: 6,
   peersPerRoom: 16,         // match rooms; the lobby has no cap
   docsPerBoard: 5000,
+  ghostBytes: 380 * 1024,   // biggest stored ghost
+  ghostCache: 400,          // ghosts kept in memory
   rate: 90, burst: 240,     // messages per second a client may send (token bucket)
   sendBuffer: 2 * 1024 * 1024
 };
 const ROOM_RE = /^[a-z0-9][a-z0-9_.-]{0,47}$/;
 const BOARD_RE = /^scores([2-9]|10)?$/;
+const GHOST_RE = /^ghosts([2-9]|10)?$/;
 const UID_RE = /^u-[a-f0-9]{20}$/;
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
@@ -44,8 +48,9 @@ const sha = s => crypto.createHash('sha256').update(String(s)).digest();
 const same = (a, b) => { const x = sha(a), y = sha(b); return crypto.timingSafeEqual(x, y); };
 
 /* ---------------- storage ---------------- */
-// DATA = { v, secret, boards: { scores: { uid: { time, falls, nick, at } }, scores2: … } }
-let DATA = { v: 1, secret: '', boards: {} };
+// DATA = { v, secret, boards: { scores: { uid: { time, falls, nick, at, v } }, scores2: … }, ghosts: { ghosts: { uid: run } } }
+// With Upstash each ghost is its own key (raze:g:<board>:<uid>) and only the ones being raced are kept in memory.
+let DATA = { v: 1, secret: '', boards: {}, ghosts: {} };
 const REDIS = process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN
   ? { url: process.env.UPSTASH_REDIS_REST_URL.replace(/\/+$/, ''), token: process.env.UPSTASH_REDIS_REST_TOKEN } : null;
 let storeOk = true;           // false if the database couldn't be read: then we never overwrite it
@@ -90,7 +95,11 @@ async function flush() {
     if (REDIS) {
       const todo = [...dirty]; dirty.clear();
       try {
-        for (const k of todo) await redis(k === 'meta' ? ['SET', 'raze:meta', JSON.stringify({ v: DATA.v, secret: DATA.secret })] : ['SET', 'raze:b:' + k, JSON.stringify(DATA.boards[k] || {})]);
+        for (const k of todo) {
+          if (k === 'meta') await redis(['SET', 'raze:meta', JSON.stringify({ v: DATA.v, secret: DATA.secret })]);
+          else if (k.startsWith('g:')) { const [, c, id] = k.split(':'), g = ghostMem.get(c + ':' + id); await redis(g ? ['SET', 'raze:g:' + c + ':' + id, JSON.stringify(g)] : ['DEL', 'raze:g:' + c + ':' + id]); }
+          else await redis(['SET', 'raze:b:' + k, JSON.stringify(DATA.boards[k] || {})]);
+        }
       } catch (e) { for (const k of todo) dirty.add(k); log('save failed', e.message); setTimeout(() => save(), 5000); }
     } else {
       dirty.clear();
@@ -156,7 +165,7 @@ class Conn {
   constructor(sock, ip) {
     this.sock = sock; this.ip = ip; this.buf = Buffer.alloc(0); this.frags = null; this.fragOp = 0; this.dead = false; this.alive = true;
     this.uid = null; this.owner = false; this.peer = 'p' + crypto.randomBytes(5).toString('hex');
-    this.rooms = new Set(); this.subs = new Set(); this.tokens = LIMITS.burst; this.lastFill = Date.now(); this.dropped = 0;
+    this.rooms = new Set(); this.subs = new Set(); this.tokens = LIMITS.burst; this.btokens = LIMITS.byteBurst; this.lastFill = Date.now(); this.dropped = 0;
     sock.setNoDelay(true);
     sock.on('data', d => this.onData(d));
     sock.on('close', () => this.cleanup());
@@ -217,14 +226,14 @@ class Conn {
     for (const c of this.subs) { const s = boardSubs.get(c); if (s) { s.delete(this); if (!s.size) boardSubs.delete(c); } }
     this.subs.clear();
   }
-  allow() {
-    const now = Date.now();
-    this.tokens = Math.min(LIMITS.burst, this.tokens + (now - this.lastFill) / 1000 * LIMITS.rate); this.lastFill = now;
-    if (this.tokens < 1) { if (++this.dropped > 2000) this.close(1008); return false; }
-    this.tokens -= 1; return true;
+  allow(bytes) {
+    const now = Date.now(), dt = (now - this.lastFill) / 1000;
+    this.tokens = Math.min(LIMITS.burst, this.tokens + dt * LIMITS.rate); this.btokens = Math.min(LIMITS.byteBurst, this.btokens + dt * LIMITS.byteRate); this.lastFill = now;
+    if (this.tokens < 1 || this.btokens < bytes) { if (++this.dropped > 2000) this.close(1008); return false; }
+    this.tokens -= 1; this.btokens -= bytes; return true;
   }
   onMsg(op, data) {
-    if (op !== 0x1 || !this.allow()) return;
+    if (op !== 0x1 || !this.allow(data.length)) return;
     let m; try { m = JSON.parse(data.toString('utf8')); } catch (e) { return; }
     if (!m || typeof m !== 'object' || typeof m.t !== 'string') return;
     if (!this.uid && m.t !== 'hello') return;
@@ -285,16 +294,65 @@ function changed(name) {
 const cleanNick = s => String(s == null ? '' : s).replace(/[\u0000-\u001f\u007f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 20);
 function checkDoc(v) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
-  for (const k of Object.keys(v)) if (!['time', 'falls', 'nick', 'at'].includes(k)) return null;
+  for (const k of Object.keys(v)) if (!['time', 'falls', 'nick', 'at', 'v'].includes(k)) return null;
   const time = Number(v.time), falls = Number(v.falls || 0);
   if (!isFinite(time) || time < 15 || time >= 36000) return null;
   if (!Number.isInteger(falls) || falls < 0 || falls > 1e6) return null;
   const out = { time: Math.round(time * 100) / 100, falls, nick: cleanNick(v.nick) };
   out.at = typeof v.at === 'string' ? v.at.slice(0, 40) : new Date().toISOString();
+  if (v.v != null) { const cv = Number(v.v); if (!Number.isInteger(cv) || cv < 0 || cv > 1000) return null; out.v = cv; }   // course version
   return out;
+}
+/* ---------------- ghosts: a recorded run for each leaderboard time ---------------- */
+const ghostMem = new Map();   // 'ghosts2:u-…' -> run (null = known missing); with Upstash this is a cache
+const ghostKey = (c, id) => c + ':' + id;
+function ghostRemember(c, id, g) {
+  const k = ghostKey(c, id); ghostMem.delete(k); ghostMem.set(k, g);
+  if (REDIS) while (ghostMem.size > LIMITS.ghostCache) { const old = ghostMem.keys().next().value; if (dirty.has('g:' + old)) break; ghostMem.delete(old); }
+}
+async function ghostGet(c, id) {
+  const k = ghostKey(c, id);
+  if (ghostMem.has(k)) { const g = ghostMem.get(k); ghostMem.delete(k); ghostMem.set(k, g); return g; }
+  if (!REDIS) return (DATA.ghosts[c] || {})[id] || null;
+  const raw = await redis(['GET', 'raze:g:' + c + ':' + id]);
+  const g = raw ? JSON.parse(raw) : null; ghostRemember(c, id, g); return g;
+}
+function ghostPut(c, id, g) {
+  if (REDIS) { ghostRemember(c, id, g); save('g:' + c + ':' + id); return; }
+  const G = DATA.ghosts[c] || (DATA.ghosts[c] = {});
+  if (g) G[id] = g; else delete G[id];
+  ghostMem.set(ghostKey(c, id), g); save('ghosts');
+}
+function checkGhost(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  for (const k of Object.keys(v)) if (!['v', 'hz', 'n', 'lv', 't', 'sp', 'c', 'd', 'nick', 'cv'].includes(k)) return null;
+  const n = Number(v.n), t = Number(v.t), hz = Number(v.hz);
+  if (!Number.isInteger(n) || n < 2 || n > 20 * 60 * 30 || !isFinite(t) || t <= 0 || t > 36000 || !(hz > 0 && hz <= 120)) return null;
+  if (typeof v.d !== 'string' || v.d.length > LIMITS.ghostBytes || !/^[A-Za-z0-9+/=]*$/.test(v.d)) return null;
+  if (v.sp != null && (!Array.isArray(v.sp) || v.sp.length > 64 || v.sp.some(x => x !== null && !isFinite(Number(x))))) return null;
+  return { v: Number(v.v) || 1, hz, n, lv: String(v.lv || '').slice(0, 32), t, sp: (v.sp || []).map(x => x === null ? null : Number(x)), c: v.c ? 1 : 0, d: v.d,
+    nick: cleanNick(v.nick), cv: v.cv == null ? undefined : Number(v.cv) };
+}
+async function ghostOp(c, m) {
+  const name = m.c, id = m.d;
+  if (m.t === 'sub') { c.sendStr(JSON.stringify({ t: 'snap', c: name, docs: [] })); return; }
+  if (m.t === 'unsub') return;
+  if (typeof id !== 'string' || !/^u-[a-f0-9]{6,40}$/.test(id)) return fail(c, m, 'invalid_argument');
+  if (m.t === 'get') { try { return reply(c, m, true, { v: await ghostGet(name, id) }); } catch (e) { return fail(c, m, 'unavailable'); } }
+  if (m.t === 'del') {
+    if (id !== c.uid && !c.owner) return fail(c, m, 'permission_denied');
+    ghostPut(name, id, null); return reply(c, m, true);
+  }
+  if (m.t !== 'set') return fail(c, m, 'invalid_argument');
+  if (id !== c.uid) return fail(c, m, 'permission_denied');
+  const g = checkGhost(m.v); if (!g) return fail(c, m, 'failed_precondition');
+  const row = (DATA.boards[name.replace('ghosts', 'scores')] || {})[id];   // only runs that are on the leaderboard get a ghost
+  if (!row || Math.abs(row.time - g.t) > 0.6) return fail(c, m, 'failed_precondition');
+  ghostPut(name, id, g); reply(c, m, true);
 }
 function boardOp(c, m) {
   const name = m.c, id = m.d;
+  if (typeof name === 'string' && GHOST_RE.test(name)) { ghostOp(c, m).catch(e => { log('ghost error', e && e.message); fail(c, m, 'unavailable'); }); return; }
   if (typeof name !== 'string' || !BOARD_RE.test(name)) return fail(c, m, 'not_found');
   if (m.t === 'sub') {
     c.subs.add(name); let s = boardSubs.get(name); if (!s) boardSubs.set(name, s = new Set()); s.add(c);

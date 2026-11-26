@@ -62,6 +62,8 @@ Do this on each browser or device you use. To log out of owner on a browser, ope
   If a player clears their browser data, they start fresh.
 - **Cheating:** times are sent by the player's browser, so a determined cheater could fake one.
   The server rejects impossible ones, under 15 seconds or over 10 hours. Anything else odd you can remove with the owner ×.
+- **Ghosts:** every leaderboard time also saves a replay of the run, so players can race the record holder's ghost.
+  Each one is a few kilobytes and lives in Upstash next to the times; when you remove a time with the owner ×, its ghost goes too.
 - **Without Upstash:** the server saves leaderboards to a `data` folder instead. That's fine on your own computer or a host with a permanent disk.
   On Render's free plan, those times get wiped every time it sleeps.
 

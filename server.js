@@ -500,9 +500,9 @@ function mpOp(c, m) {
   if (since < t * 1000 - 1500) { log('climb turned down', r, 'clock', t, since); return fail(c, m, 'failed_precondition', 'clock'); }
   const tt = Math.round(t * 100) / 100;
   for (const [p, q] of [[mine, other], [other, mine]]) {
-    const d = B[p.uid]; if (d && d.time <= tt) continue;
+    const d = B[p.uid]; if (d && d.v === 2 && d.time <= tt) continue;   // v2: times since the clock started on the first jump
     if (!d && Object.keys(B).length >= LIMITS.docsPerBoard) continue;
-    B[p.uid] = { time: tt, nick: p.nick || (d && d.nick) || '', mate: q.nick || '', mid: q.uid, at, v: 1 };
+    B[p.uid] = { time: tt, nick: p.nick || (d && d.nick) || '', mate: q.nick || '', mid: q.uid, at, v: 2 };
   }
   changed(k); reply(c, m, true, { counted: 1 });
 }

@@ -4,7 +4,7 @@
   Every time arrives with its ghost: the run's path, sampled 20 times a second. The server replays that
   path against the course (courses.json, exported from the game) and turns the time down if the path
   couldn't have come from the real game:
-    - the ghost's length has to match the time, and it has to start at the start line and end in the portal
+    - the ghost's length has to match the time, and it has to start on the start pad and end in the portal
     - nobody moves faster than the game allows or jumps further than one sample without it being a respawn
     - respawns land on a checkpoint you'd already reached (or a teleport gate's exit)
     - the path never goes through walls, through lasers, or below the kill floor
@@ -16,7 +16,8 @@ const zlib = require('zlib');
 
 const U = 0.0254, HZ = 20, CUT = 4, AIR = 2, DUCK = 1;
 /* Ghosts (format 3) are sampled on the game's own physics clock, exactly every 1/20 s from the moment the
-   runner leaves the start pad, so the path can be held to the game's physics closely. */
+   clock starts (the first jump), so the path can be held to the game's physics closely. The flag byte also
+   carries the keys held (8 W, 16 A, 32 S, 64 D, 128 jump) for replays; nothing here reads them. */
 const T = {
   carry: 400,             // u/s a moving platform or belt can add on top of the game's speed cap
   stepUp: 0.95,           // instant rise from a step, a ledge grab and a crouch-tuck together (m)
@@ -121,9 +122,9 @@ function verifyRun(C, doc, g, opt) {
   const grav = C.grav * U, vmax = (C.maxVel + T.carry) * U, stepMax = vmax / HZ + 0.1;
   const riseMax = C.maxUp * U / HZ + T.stepUp;
 
-  // start line: the clock starts as you step off the front of the start pad
+  // start: the clock starts on your first jump, or as you step off the front of the start pad, so the first sample is on or just past the pad
   const c0 = C.cps[0];
-  if (!part && !(Z[0] < -4.9 && Z[0] > -8 && X[0] > c0.r[0] - 2 && X[0] < c0.r[2] + 2 && Y[0] > c0.top - 3 && Y[0] < c0.top + 4)) return no('start', 0);
+  if (!part && !(Z[0] < c0.r[3] + 0.5 && Z[0] > -8 && X[0] > c0.r[0] - 2 && X[0] < c0.r[2] + 2 && Y[0] > c0.top - 3 && Y[0] < c0.top + 4)) return no('start', 0);
   // finish: the last sample is taken as you go through the portal
   const p = C.portal, e = n - 1;
   if (!part && !(Math.abs(X[e] - p[0]) < 3 && Math.abs(Z[e] - p[2]) < 3 && Y[e] > C.finishTop - 1.5 && Y[e] < C.finishTop + 3.6)) return no('finish', e);

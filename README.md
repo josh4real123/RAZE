@@ -1,4 +1,4 @@
-# RAZE — website version
+# Bhop Strike — website version
 
 This folder is the whole game as a normal website. It doesn't need Claude, so anyone with the link can play.
 Online 1v1, Duo Climb, the leaderboards and your owner knife vault all run through `server.js`.
@@ -100,7 +100,7 @@ They're built from the same game file as the website, so after any change to the
 ## Security and cheating
 
 No online game can promise cheating is *impossible*, because the game runs on the player's own computer and they can change anything on it.
-What RAZE does is make faking a time very hard, and check every time on the server before anyone else sees it:
+What Bhop Strike does is make faking a time very hard, and check every time on the server before anyone else sees it:
 
 - **A time only goes up together with the run behind it.** The game records every run as a ghost (your position 20 times a second, on the game's own clock).
   The server refuses any time that arrives without its ghost, and refuses bare edits to times.
